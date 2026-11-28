@@ -6,7 +6,7 @@
 // from a separate URL: the only option that keeps working once this package
 // is installed as a dependency (a library cannot assume the host serves its
 // internal asset paths). Adds ~11MB (4MB gzipped) to the bundle.
-import { createC2pa } from '@contentauth/c2pa-web/inline';
+import { Context, createC2pa, Reader } from '@contentauth/c2pa-web/inline';
 
 export const DEFAULT_TRUST_ANCHORS_URL = 'https://contentcredentials.org/trust/anchors.pem';
 
@@ -30,11 +30,11 @@ interface C2paSingleton {
   errorVars?: Record<string, string | number>;
 }
 
-// The SDK instance type is intentionally loose: exact settings key casing
-// (trustAnchors vs trust_anchors) is verified against the installed version
-// at runtime via a fallback chain below.
-
-let c2pa: any = null;
+// The SDK's C2pa handle carries a Worker; trust behaviour lives on a
+// per-Context basis (see below), so the instance itself stays a plain
+// object with a dispose() teardown.
+let c2pa: { dispose(): void } | null = null;
+let activeContext: Context | null = null;
 const singleton: C2paSingleton = {
   anchorsUrl: null,
   certCount: null,
@@ -70,11 +70,18 @@ async function fetchPem(url: string, timeoutMs = 15000): Promise<string> {
 }
 
 /**
- * (Re)create the c2pa instance. Pass a PEM-bundle URL to validate against a
- * custom trust root, or null to use the SDK defaults. On fetch failure the
- * SDK defaults are used and `trustInfo().error` explains why. Engine init is
- * bounded: if the SDK never settles (observed with blob-backed WASM on
- * WebKit), the plugin degrades to status reporting instead of hanging boot.
+ * (Re)configure trust for the c2pa instance. Pass a PEM-bundle URL to validate
+ * against a custom trust root, or null to use the SDK defaults. On fetch
+ * failure the SDK defaults are used and `trustInfo().error` explains why.
+ * Engine init is bounded: if the SDK never settles (observed with blob-backed
+ * WASM on WebKit), the plugin degrades to status reporting instead of hanging
+ * boot.
+ *
+ * Since c2pa-web 0.16 the factory API was removed: `createC2pa({ settings })`
+ * and `c2pa.reader.fromBlob()` no longer exist. The engine is now configured
+ * per `Context` passed to `Reader.fromBlob(c2pa, format, blob, context)`, so
+ * the (expensive) worker/WASM instance is created once and only the cheap
+ * Context changes when the trust root changes.
  */
 const INIT_TIMEOUT_MS = 15000;
 
@@ -93,7 +100,6 @@ async function withTimeout<T>(promise: Promise<T>): Promise<T | null> {
 
 export async function configureTrust(anchorsUrl: string | null): Promise<C2paSingleton> {
   statusCache.clear();
-  c2pa = null;
   singleton.anchorsUrl = anchorsUrl;
   singleton.certCount = null;
   singleton.errorKey = null;
@@ -109,39 +115,30 @@ export async function configureTrust(anchorsUrl: string | null): Promise<C2paSin
       console.debug('[tify-plugins] Could not load trust anchors:', anchorsUrl, error);
       singleton.errorKey = 'Could not load trust anchors from {url}. Using SDK defaults.';
       singleton.errorVars = { url: anchorsUrl };
+      pem = null;
     }
   }
 
-  const attempts: Array<() => Promise<unknown>> = [];
-  if (pem) {
-    // c2pa-web mirrors c2pa-rs settings; key casing differs across versions,
-    // so try camelCase first, then snake_case, then defaults.
-    attempts.push(() =>
-      createC2pa({
-        settings: { trust: { trustAnchors: pem }, cawgTrust: { trustAnchors: pem } },
-      } as unknown as never),
-    );
-    attempts.push(() =>
-      createC2pa({
-        settings: { trust: { trust_anchors: pem }, cawg_trust: { trust_anchors: pem } },
-      } as unknown as never),
-    );
-  }
-  attempts.push(() => createC2pa());
+  // Context settings are camelCase in JS; the SDK snake_cases them onto the
+  // wire. PEM text (not a URL) is passed through untouched, since we already
+  // fetched it for the cert count — the Context would otherwise fetch again.
+  const settings = pem ? { trust: { trustAnchors: pem }, cawgTrust: { trustAnchors: pem } } : {};
+  activeContext = new Context(settings);
 
-  let lastError: unknown = null;
-  for (const attempt of attempts) {
-    try {
-      const created = await withTimeout(attempt());
-      if (created === null) break; // engine init timed out: degrade below
+  try {
+    if (!c2pa) {
+      const created = await withTimeout(createC2pa());
+      if (created === null) {
+        // Engine init timed out: degrade below.
+        throw new Error('c2pa-web initialisation timed out');
+      }
       c2pa = created;
-      singleton.ready = true;
-      return trustInfo();
-    } catch (error) {
-      lastError = error;
     }
+    singleton.ready = true;
+    return trustInfo();
+  } catch (error) {
+    console.debug('[tify-plugins] Could not initialise c2pa-web:', error);
   }
-  console.debug('[tify-plugins] Could not initialise c2pa-web:', lastError);
   singleton.errorKey = 'Could not initialise c2pa-web.';
   singleton.errorVars = {};
   return trustInfo();
@@ -185,7 +182,12 @@ export async function readTileStatus(
       status.detailKey = 'C2PA engine unavailable';
       return status;
     }
-    const reader = await c2pa.reader.fromBlob(blob.type || 'image/jpeg', blob);
+    const reader = await Reader.fromBlob(
+      c2pa as never,
+      blob.type || 'image/jpeg',
+      blob,
+      activeContext ?? undefined,
+    );
     if (!reader) {
       // No readable manifest store: the tile is unsigned, not broken.
       status.state = 'unsigned';
@@ -193,8 +195,23 @@ export async function readTileStatus(
       return status;
     }
     try {
-      const store = await reader.manifestStore();
-      const active = store?.activeManifest;
+      const store = (await reader.manifestStore()) as unknown as {
+        active_manifest?: string | null;
+        manifests?: Record<string, unknown>;
+        validation_status?: Array<{ success?: boolean | null; code?: string }>;
+        [key: string]: unknown;
+      };
+      const activeLabel = store?.active_manifest;
+      const active =
+        typeof activeLabel === 'string' && store?.manifests
+          ? (store.manifests[activeLabel] as
+              | {
+                  label?: string | null;
+                  claim_generator?: string | null;
+                  claim_generator_info?: Array<{ name?: string | null }> | null;
+                }
+              | undefined)
+          : undefined;
       if (!active) {
         status.state = 'unsigned';
         status.detailKey = 'Tile carries no C2PA manifest';
@@ -202,9 +219,9 @@ export async function readTileStatus(
       }
       status.manifestLabel = active.label ?? undefined;
       const claimGenerator =
-        active.claimGeneratorInfo?.[0]?.name ?? active.claimGenerator ?? undefined;
+        active.claim_generator_info?.[0]?.name ?? active.claim_generator ?? undefined;
       if (claimGenerator) status.signer = String(claimGenerator);
-      const failing = (active.validationStatus ?? []).filter(
+      const failing = (store.validation_status ?? []).filter(
         (entry: { success?: boolean | null }) => entry.success === false,
       );
       if (failing.length > 0) {
