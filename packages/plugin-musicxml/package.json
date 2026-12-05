@@ -47,7 +47,7 @@
     "opensheetmusicdisplay": "^3.0.0"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1",
+    "@playwright/test": "^1.65.2",
     "linkedom": "^0.18.15"
   },
   "peerDependencies": {
