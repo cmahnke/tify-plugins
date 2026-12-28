@@ -48,6 +48,41 @@ import {
 
 import { DOCK_ICONS, dockPanel, type DockHandle } from '@projektemacher/tify-plugin-core';
 
+/**
+ * @annotorious/openseadragon >= 3.9 hit-tests by passing a `Point` from its
+ * own `openseadragon` import into `viewport.viewportToImageCoordinates()`.
+ * TIFY bundles a private OpenSeadragon copy, so that call's `instanceof
+ * Point` check fails for annotorious' point class and OpenSeadragon silently
+ * converts to (0, 0) — canvas hover/click selection then never hits. Passing
+ * the numeric components (exactly what OpenSeadragon does for genuine
+ * Points) is result-identical for native points and fixes foreign ones.
+ * Remove once annotorious passes numbers again or TIFY shares one
+ * OpenSeadragon instance with consumers.
+ */
+function patchForeignPointConversion(viewer: OpenSeadragonAnnotator['viewer']): void {
+  const viewport = viewer.viewport as unknown as {
+    viewportToImageCoordinates: (arg: unknown, y?: number) => unknown;
+  };
+  const original = viewport.viewportToImageCoordinates;
+  // Idempotent per viewport (plugin may be created more than once).
+  if ((original as { __tifyForeignPointPatched?: boolean }).__tifyForeignPointPatched) return;
+  const patched = (arg: unknown, y?: number): unknown => {
+    if (
+      y === undefined &&
+      arg !== null &&
+      typeof arg === 'object' &&
+      typeof (arg as { x?: unknown }).x === 'number' &&
+      typeof (arg as { y?: unknown }).y === 'number'
+    ) {
+      const point = arg as { x: number; y: number };
+      return original.call(viewer.viewport, point.x, point.y);
+    }
+    return original.call(viewer.viewport, arg, y);
+  };
+  (patched as { __tifyForeignPointPatched?: boolean }).__tifyForeignPointPatched = true;
+  viewport.viewportToImageCoordinates = patched;
+}
+
 export interface AnnotoriousOptions {
   /**
    * Host element for the annotation list. Omit to let the plugin create its
@@ -208,6 +243,7 @@ export async function annotoriousPlugin(
   try {
     anno = createOSDAnnotator(viewer, { drawingEnabled: false, style: shapeStyle });
     anno.setUserSelectAction(UserSelectAction.SELECT);
+    patchForeignPointConversion(viewer);
   } catch (error) {
     console.debug('[tify-plugins] Annotorious canvas unavailable:', error);
     anno = null;

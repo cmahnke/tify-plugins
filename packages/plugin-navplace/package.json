@@ -45,10 +45,10 @@
   },
   "dependencies": {
     "@projektemacher/tify-plugin-core": "^0.3.0",
-    "maplibre-gl": "^6.21.0"
+    "maplibre-gl": "^6.23.1"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.0"
+    "@playwright/test": "^1.66.1"
   },
   "peerDependencies": {
     "tify": "0.36.2"

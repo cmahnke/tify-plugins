@@ -40,7 +40,7 @@
   },
   "dependencies": {
     "@projektemacher/tify-plugin-core": "^0.3.0",
-    "@contentauth/c2pa-web": "^0.17.1"
+    "@contentauth/c2pa-web": "^0.17.5"
   },
   "peerDependencies": {
     "tify": "0.36.2"
@@ -53,6 +53,6 @@
     "access": "public"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.0"
+    "@playwright/test": "^1.66.1"
   }
 }
