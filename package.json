@@ -43,7 +43,7 @@
     "eslint-config-prettier": "^10.2.0",
     "globals": "^17.15.1",
     "highlight.js": "^11.13.0",
-    "marked": "^18.4.4",
+    "marked": "^18.4.5",
     "marked-highlight": "^2.2.4",
     "prettier": "^3.10.3",
     "stylelint": "^18.3.0",
